@@ -140,6 +140,20 @@ the reference while building the STS vertical slice.
   so the reference's login works), `aws login` / `login_session`, and MFA input is not
   hidden the way the reference's `getpass` hides it.
 
+- **`ecs execute-command` and `ssm start-session`** hand a successful response to
+  `session-manager-plugin` and do not print it. The session token and stream URL are
+  the plugin's arguments (or, for an SSM plugin newer than 1.2.497.0, the
+  `AWS_SSM_START_SESSION_RESPONSE` environment variable) and are not written to stdout
+  or logged. The parent ignores SIGINT, SIGQUIT and SIGTSTP while the plugin runs.
+  A missing plugin exits 255 with the reference's "SessionManagerPlugin is not found"
+  message. ECS checks for the plugin before ExecuteCommand; SSM calls TerminateSession
+  when the plugin is absent after StartSession.
+
+  Three deliberate differences from the reference: the process exits with the plugin's
+  status (the reference raises `CalledProcessError` and exits 255); a plugin killed by
+  a signal exits 128 plus the signal number; and a container with no runtime id is an
+  error rather than a target ending in `_None`.
+
 ### Outstanding
 
 - **Protocols** — all six AWS wire protocols are implemented and verified
