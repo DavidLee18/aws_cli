@@ -36,6 +36,7 @@ mod logs_tail;
 mod paginate;
 mod s3;
 mod servicecatalog;
+mod sessionmanager;
 mod sshkey;
 mod sso;
 mod wait;
@@ -632,6 +633,10 @@ fn run() -> Result<ExitCode, Failure> {
         return wait::run(&client, waiter, &waiter_name, input.as_ref());
     }
 
+    // `ecs execute-command` checks that session-manager-plugin is installed before the
+    // API call. A missing plugin must not start a session, and must not print one.
+    sessionmanager::before_request(&cli_service, wire_name)?;
+
     let value = paginate::run(&paginate::Settings {
         service: &cli_service,
         operation: &parsed.operation,
@@ -641,6 +646,24 @@ fn run() -> Result<ExitCode, Failure> {
         page_size: parsed.page_size,
         starting_token: parsed.starting_token.clone(),
     }, issue)?;
+
+    // Session operations do not print the response: it carries the stream URL and the
+    // session token. The plugin inherits the terminal and its exit code is ours.
+    let profile = parsed.profile.as_deref().unwrap_or("");
+    if let Some(code) = sessionmanager::after_response(
+        &cli_service,
+        wire_name,
+        input.as_ref(),
+        &value,
+        &sessionmanager::Handoff {
+            region: &client.endpoint.signing_region,
+            profile,
+            endpoint_url: &client.endpoint.url,
+        },
+        &mut |operation, body| client.call(operation, body),
+    )? {
+        return Ok(exit::code(code));
+    }
 
     // --query runs after the pagination merge and after ResponseMetadata removal, so an
     // expression can never see either. Matches the reference's ordering.
