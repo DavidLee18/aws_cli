@@ -351,10 +351,20 @@ fn serialize_rest(
         }
         // botocore sends NO Content-Type for restXml, even with an XML body; the spec
         // says application/xml but the reference omits it, and services accept that.
-        Protocol::RestXml => (
-            xml_request_body(model, shape, &bound, values, operation_wire_name)?,
-            None,
-        ),
+        Protocol::RestXml => {
+            // The document root is the input shape's name (`ChangeResourceRecordSetsRequest`),
+            // or that shape's `xmlName` when the model sets one. The operation name is a
+            // different identifier and Route 53 rejects it as the root element.
+            let shape_name = op
+                .input
+                .as_ref()
+                .map(|input| input.target.name())
+                .unwrap_or(operation_wire_name);
+            (
+                xml_request_body(model, shape, &bound, values, shape_name)?,
+                None,
+            )
+        }
         _ => (String::new(), None),
     };
 
@@ -379,15 +389,16 @@ fn encode_query(pairs: &[(String, String)]) -> String {
 /// The XML request body for a `restXml` operation.
 ///
 /// Either the payload member serialised on its own, or the members the HTTP bindings did
-/// not claim wrapped in the operation's request element. Returning an empty string when
-/// there is nothing to send is right; returning one when there *is* something was the bug
-/// — `s3api put-bucket-tagging` sent no body at all and the service saw an empty request.
+/// not claim wrapped in the input shape's request element (`shape_name`, unless the shape
+/// carries `xmlName`). Returning an empty string when there is nothing to send is right;
+/// returning one when there *is* something was the bug — `s3api put-bucket-tagging` sent
+/// no body at all and the service saw an empty request.
 fn xml_request_body(
     model: &Model,
     shape: &StructureShape,
     bound: &http_binding::BoundRequest,
     values: &Value,
-    operation_wire_name: &str,
+    shape_name: &str,
 ) -> Result<String, ProtocolError> {
     if let Some(name) = &bound.payload_member {
         let Some(member) = shape.members.get(name) else { return Ok(String::new()) };
@@ -409,7 +420,7 @@ fn xml_request_body(
     if object.is_empty() {
         return Ok(String::new());
     }
-    xml::serialize_request(model, shape, operation_wire_name, &Value::Object(object))
+    xml::serialize_request(model, shape, shape_name, &Value::Object(object))
 }
 
 /// Parse a successful response body into the JSON the CLI prints.
@@ -604,5 +615,355 @@ mod tests {
     fn a_token_trait_on_the_target_shape_counts() {
         let document = body("put-thing", None);
         assert!(is_uuid_v4(document["ClientToken"].as_str().unwrap_or("")));
+    }
+
+    /// Serialise one restXml operation and return `(path, body)`.
+    fn rest_xml(model_json: &str, operation: &str, input: &Value) -> (String, String) {
+        let model = Model::from_json(model_json.as_bytes()).expect("model");
+        let (id, op) = model.operation(operation).expect("operation");
+        let input_shape = model.operation_input(op).expect("input shape");
+        let wire = serialize(
+            &model,
+            Protocol::RestXml,
+            id.name(),
+            op,
+            input_shape,
+            Some(input),
+        )
+        .expect("serialize");
+        let bytes = wire.body.as_bytes().expect("in-memory body");
+        let text = String::from_utf8(bytes.to_vec()).expect("xml is utf-8");
+        (wire.path, text)
+    }
+
+    /// Route 53 rejects `<ChangeResourceRecordSets>`: the document root is the input
+    /// shape (`ChangeResourceRecordSetsRequest`), with the service `xmlNamespace`.
+    /// `HostedZoneId` is a label, so it belongs in the path and not in the body.
+    #[test]
+    fn change_resource_record_sets_root_is_the_input_shape() {
+        let model = r#"{
+          "smithy": "2.0",
+          "shapes": {
+            "com.amazonaws.route53#Route53": {
+              "type": "service", "version": "2013-04-01",
+              "operations": [{"target": "com.amazonaws.route53#ChangeResourceRecordSets"}],
+              "traits": {
+                "aws.protocols#restXml": {},
+                "smithy.api#xmlNamespace": {"uri": "https://route53.amazonaws.com/doc/2013-04-01/"}
+              }
+            },
+            "com.amazonaws.route53#Str": {"type": "string"},
+            "com.amazonaws.route53#Long": {"type": "long"},
+            "com.amazonaws.route53#ResourceRecord": {"type": "structure", "members": {
+              "Value": {"target": "com.amazonaws.route53#Str"}
+            }},
+            "com.amazonaws.route53#ResourceRecords": {"type": "list", "member": {
+              "target": "com.amazonaws.route53#ResourceRecord",
+              "traits": {"smithy.api#xmlName": "ResourceRecord"}
+            }},
+            "com.amazonaws.route53#ResourceRecordSet": {"type": "structure", "members": {
+              "Name": {"target": "com.amazonaws.route53#Str"},
+              "Type": {"target": "com.amazonaws.route53#Str"},
+              "TTL": {"target": "com.amazonaws.route53#Long"},
+              "ResourceRecords": {"target": "com.amazonaws.route53#ResourceRecords"}
+            }},
+            "com.amazonaws.route53#Change": {"type": "structure", "members": {
+              "Action": {"target": "com.amazonaws.route53#Str"},
+              "ResourceRecordSet": {"target": "com.amazonaws.route53#ResourceRecordSet"}
+            }},
+            "com.amazonaws.route53#Changes": {"type": "list", "member": {
+              "target": "com.amazonaws.route53#Change",
+              "traits": {"smithy.api#xmlName": "Change"}
+            }},
+            "com.amazonaws.route53#ChangeBatch": {"type": "structure", "members": {
+              "Changes": {"target": "com.amazonaws.route53#Changes"}
+            }},
+            "com.amazonaws.route53#ChangeResourceRecordSets": {
+              "type": "operation",
+              "input": {"target": "com.amazonaws.route53#ChangeResourceRecordSetsRequest"},
+              "traits": {"smithy.api#http": {
+                "method": "POST",
+                "uri": "/2013-04-01/hostedzone/{HostedZoneId}/rrset",
+                "code": 200
+              }}
+            },
+            "com.amazonaws.route53#ChangeResourceRecordSetsRequest": {"type": "structure", "members": {
+              "HostedZoneId": {"target": "com.amazonaws.route53#Str",
+                "traits": {"smithy.api#httpLabel": {}}},
+              "ChangeBatch": {"target": "com.amazonaws.route53#ChangeBatch"}
+            }}
+          }
+        }"#;
+        let (path, body) = rest_xml(
+            model,
+            "change-resource-record-sets",
+            &json!({
+                "HostedZoneId": "Z02506471H3YQC5UZF33P",
+                "ChangeBatch": {
+                    "Changes": [{
+                        "Action": "DELETE",
+                        "ResourceRecordSet": {
+                            "Name": "ridgelinenotes.com.",
+                            "Type": "A",
+                            "TTL": 300,
+                            "ResourceRecords": [{"Value": "35.75.186.89"}]
+                        }
+                    }]
+                }
+            }),
+        );
+        assert_eq!(path, "/2013-04-01/hostedzone/Z02506471H3YQC5UZF33P/rrset");
+        assert_eq!(
+            body,
+            "<ChangeResourceRecordSetsRequest xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\">\
+             <ChangeBatch><Changes><Change><Action>DELETE</Action><ResourceRecordSet>\
+             <Name>ridgelinenotes.com.</Name><Type>A</Type><TTL>300</TTL>\
+             <ResourceRecords><ResourceRecord><Value>35.75.186.89</Value></ResourceRecord>\
+             </ResourceRecords></ResourceRecordSet></Change></Changes></ChangeBatch>\
+             </ChangeResourceRecordSetsRequest>"
+        );
+        assert!(
+            !body.contains("<ChangeResourceRecordSets>"),
+            "operation name must not be the document root: {body}"
+        );
+        assert!(!body.contains("HostedZoneId"), "label must not be copied into the body: {body}");
+    }
+
+    /// A document-bodied CloudFront operation has the same shape-name root, and the
+    /// CloudFront namespace, not the operation name.
+    #[test]
+    fn cloudfront_document_root_is_the_input_shape() {
+        let model = r#"{
+          "smithy": "2.0",
+          "shapes": {
+            "com.amazonaws.cloudfront#CloudFront": {
+              "type": "service", "version": "2020-05-31",
+              "operations": [{"target": "com.amazonaws.cloudfront#CreateFunction"}],
+              "traits": {
+                "aws.protocols#restXml": {},
+                "smithy.api#xmlNamespace": {"uri": "http://cloudfront.amazonaws.com/doc/2020-05-31/"}
+              }
+            },
+            "com.amazonaws.cloudfront#Str": {"type": "string"},
+            "com.amazonaws.cloudfront#CreateFunction": {
+              "type": "operation",
+              "input": {"target": "com.amazonaws.cloudfront#CreateFunctionRequest"},
+              "traits": {"smithy.api#http": {
+                "method": "POST", "uri": "/2020-05-31/function", "code": 201
+              }}
+            },
+            "com.amazonaws.cloudfront#CreateFunctionRequest": {"type": "structure", "members": {
+              "Name": {"target": "com.amazonaws.cloudfront#Str"}
+            }}
+          }
+        }"#;
+        let (_, body) = rest_xml(model, "create-function", &json!({"Name": "edge"}));
+        assert_eq!(
+            body,
+            "<CreateFunctionRequest xmlns=\"http://cloudfront.amazonaws.com/doc/2020-05-31/\">\
+             <Name>edge</Name></CreateFunctionRequest>"
+        );
+    }
+
+    /// `xmlName` on the input shape (botocore `locationName`) wins over the shape name.
+    #[test]
+    fn input_shape_xml_name_overrides_the_shape_name() {
+        let model = r#"{
+          "smithy": "2.0",
+          "shapes": {
+            "com.x#Svc": {
+              "type": "service", "version": "1",
+              "operations": [{"target": "com.x#DoThing"}],
+              "traits": {
+                "aws.protocols#restXml": {},
+                "smithy.api#xmlNamespace": {"uri": "https://example.amazonaws.com/doc/"}
+              }
+            },
+            "com.x#Str": {"type": "string"},
+            "com.x#DoThing": {
+              "type": "operation",
+              "input": {"target": "com.x#DoThingRequest"},
+              "traits": {"smithy.api#http": {"method": "POST", "uri": "/", "code": 200}}
+            },
+            "com.x#DoThingRequest": {
+              "type": "structure",
+              "members": {"Name": {"target": "com.x#Str"}},
+              "traits": {"smithy.api#xmlName": "CustomRoot"}
+            }
+          }
+        }"#;
+        let (_, body) = rest_xml(model, "do-thing", &json!({"Name": "n"}));
+        assert_eq!(
+            body,
+            "<CustomRoot xmlns=\"https://example.amazonaws.com/doc/\"><Name>n</Name></CustomRoot>"
+        );
+    }
+
+    /// A payload member is the whole document. Its `xmlName` is the root — not the
+    /// input shape (`CreateDistributionRequest`) and not the operation.
+    #[test]
+    fn payload_member_xml_name_is_the_document_root() {
+        let model = r#"{
+          "smithy": "2.0",
+          "shapes": {
+            "com.amazonaws.cloudfront#CloudFront": {
+              "type": "service", "version": "2020-05-31",
+              "operations": [
+                {"target": "com.amazonaws.cloudfront#CreateDistribution"},
+                {"target": "com.amazonaws.s3#PutBucketTagging"},
+                {"target": "com.amazonaws.s3#CompleteMultipartUpload"},
+                {"target": "com.amazonaws.s3#SelectObjectContent"}
+              ],
+              "traits": {
+                "aws.protocols#restXml": {},
+                "smithy.api#xmlNamespace": {"uri": "http://s3.amazonaws.com/doc/2006-03-01/"}
+              }
+            },
+            "com.amazonaws.cloudfront#Str": {"type": "string"},
+            "com.amazonaws.cloudfront#DistributionConfig": {"type": "structure", "members": {
+              "CallerReference": {"target": "com.amazonaws.cloudfront#Str"}
+            }},
+            "com.amazonaws.cloudfront#CreateDistribution": {
+              "type": "operation",
+              "input": {"target": "com.amazonaws.cloudfront#CreateDistributionRequest"},
+              "traits": {"smithy.api#http": {
+                "method": "POST", "uri": "/2020-05-31/distribution", "code": 201
+              }}
+            },
+            "com.amazonaws.cloudfront#CreateDistributionRequest": {"type": "structure", "members": {
+              "DistributionConfig": {
+                "target": "com.amazonaws.cloudfront#DistributionConfig",
+                "traits": {"smithy.api#httpPayload": {}, "smithy.api#xmlName": "DistributionConfig"}
+              }
+            }},
+            "com.amazonaws.s3#Tag": {"type": "structure", "members": {
+              "Key": {"target": "com.amazonaws.cloudfront#Str"},
+              "Value": {"target": "com.amazonaws.cloudfront#Str"}
+            }},
+            "com.amazonaws.s3#TagSet": {"type": "list", "member": {
+              "target": "com.amazonaws.s3#Tag",
+              "traits": {"smithy.api#xmlName": "Tag"}
+            }},
+            "com.amazonaws.s3#Tagging": {"type": "structure", "members": {
+              "TagSet": {"target": "com.amazonaws.s3#TagSet"}
+            }},
+            "com.amazonaws.s3#PutBucketTagging": {
+              "type": "operation",
+              "input": {"target": "com.amazonaws.s3#PutBucketTaggingRequest"},
+              "traits": {"smithy.api#http": {
+                "method": "PUT", "uri": "/{Bucket}?tagging", "code": 200
+              }}
+            },
+            "com.amazonaws.s3#PutBucketTaggingRequest": {"type": "structure", "members": {
+              "Bucket": {"target": "com.amazonaws.cloudfront#Str",
+                "traits": {"smithy.api#httpLabel": {}}},
+              "Tagging": {
+                "target": "com.amazonaws.s3#Tagging",
+                "traits": {"smithy.api#httpPayload": {}, "smithy.api#xmlName": "Tagging"}
+              }
+            }},
+            "com.amazonaws.s3#CompletedPart": {"type": "structure", "members": {
+              "PartNumber": {"target": "com.amazonaws.cloudfront#Str"},
+              "ETag": {"target": "com.amazonaws.cloudfront#Str"}
+            }},
+            "com.amazonaws.s3#Parts": {"type": "list", "member": {
+              "target": "com.amazonaws.s3#CompletedPart",
+              "traits": {"smithy.api#xmlName": "Part"}
+            }},
+            "com.amazonaws.s3#CompletedMultipartUpload": {"type": "structure", "members": {
+              "Parts": {"target": "com.amazonaws.s3#Parts"}
+            }},
+            "com.amazonaws.s3#CompleteMultipartUpload": {
+              "type": "operation",
+              "input": {"target": "com.amazonaws.s3#CompleteMultipartUploadRequest"},
+              "traits": {"smithy.api#http": {
+                "method": "POST", "uri": "/{Bucket}/{Key}", "code": 200
+              }}
+            },
+            "com.amazonaws.s3#CompleteMultipartUploadRequest": {"type": "structure", "members": {
+              "Bucket": {"target": "com.amazonaws.cloudfront#Str",
+                "traits": {"smithy.api#httpLabel": {}}},
+              "Key": {"target": "com.amazonaws.cloudfront#Str",
+                "traits": {"smithy.api#httpLabel": {}}},
+              "MultipartUpload": {
+                "target": "com.amazonaws.s3#CompletedMultipartUpload",
+                "traits": {
+                  "smithy.api#httpPayload": {},
+                  "smithy.api#xmlName": "CompleteMultipartUpload"
+                }
+              }
+            }},
+            "com.amazonaws.s3#SelectObjectContent": {
+              "type": "operation",
+              "input": {"target": "com.amazonaws.s3#SelectObjectContentRequest"},
+              "traits": {"smithy.api#http": {
+                "method": "POST", "uri": "/{Bucket}/{Key+}?select&select-type=2", "code": 200
+              }}
+            },
+            "com.amazonaws.s3#SelectObjectContentRequest": {"type": "structure", "members": {
+              "Bucket": {"target": "com.amazonaws.cloudfront#Str",
+                "traits": {"smithy.api#httpLabel": {}}},
+              "Key": {"target": "com.amazonaws.cloudfront#Str",
+                "traits": {"smithy.api#httpLabel": {}}},
+              "Expression": {"target": "com.amazonaws.cloudfront#Str"}
+            }}
+          }
+        }"#;
+
+        let (_, distribution) = rest_xml(
+            model,
+            "create-distribution",
+            &json!({"DistributionConfig": {"CallerReference": "ref"}}),
+        );
+        assert_eq!(
+            distribution,
+            "<DistributionConfig xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <CallerReference>ref</CallerReference></DistributionConfig>"
+        );
+
+        let (path, tagging) = rest_xml(
+            model,
+            "put-bucket-tagging",
+            &json!({"Bucket": "b", "Tagging": {"TagSet": [{"Key": "k", "Value": "v"}]}}),
+        );
+        assert_eq!(path, "/b");
+        assert_eq!(
+            tagging,
+            "<Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet></Tagging>"
+        );
+
+        // The member is `MultipartUpload` and the shape is `CompletedMultipartUpload`.
+        // The wire name is the member's `xmlName`, `CompleteMultipartUpload`.
+        let (_, upload) = rest_xml(
+            model,
+            "complete-multipart-upload",
+            &json!({
+                "Bucket": "b",
+                "Key": "k",
+                "MultipartUpload": {"Parts": [{"PartNumber": "1", "ETag": "abc"}]}
+            }),
+        );
+        assert!(
+            upload.starts_with(
+                "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+            ),
+            "{upload}"
+        );
+        assert!(upload.contains("<Parts><Part><PartNumber>1</PartNumber><ETag>abc</ETag></Part></Parts>"), "{upload}");
+        assert!(!upload.contains("CompletedMultipartUpload"), "{upload}");
+        assert!(!upload.contains("CompleteMultipartUploadRequest"), "{upload}");
+
+        // No payload member: the input shape name is the root, as with Route 53.
+        let (_, select) = rest_xml(
+            model,
+            "select-object-content",
+            &json!({"Bucket": "b", "Key": "obj", "Expression": "SELECT * FROM S3Object"}),
+        );
+        assert_eq!(
+            select,
+            "<SelectObjectContentRequest xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <Expression>SELECT * FROM S3Object</Expression></SelectObjectContentRequest>"
+        );
     }
 }
