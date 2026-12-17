@@ -259,20 +259,26 @@ fn escape(text: &str, out: &mut String) {
 
 /// Serialise an operation's un-bound members as its request document.
 ///
-/// The root element is the input shape's `xmlName` when it has one, and the operation
-/// name otherwise — S3 names most of them (`Tagging`, `CORSConfiguration`), and where it
-/// does not the operation name is what the service expects.
+/// The root element is the input shape's `xmlName` (botocore `locationName`) when it
+/// has one, and the shape's own name otherwise. That is `ChangeResourceRecordSetsRequest`,
+/// not the operation `ChangeResourceRecordSets`: Route 53 rejects the operation name.
+/// Payload members are not passed here; they are a document of their own, named by
+/// [`serialize_payload`].
+///
+/// `shape_name` is the input shape's name (the part after `#`). Callers must not pass
+/// the operation name: the two differ for every document-bodied Route 53 and CloudFront
+/// operation, and for S3 `SelectObjectContent`.
 pub fn serialize_request(
     model: &Model,
     shape: &StructureShape,
-    operation_wire_name: &str,
+    shape_name: &str,
     values: &Value,
 ) -> Result<String, ProtocolError> {
     let root = shape
         .traits
         .get("smithy.api#xmlName")
         .and_then(|v| v.as_str())
-        .unwrap_or(operation_wire_name);
+        .unwrap_or(shape_name);
 
     let mut out = String::new();
     out.push('<');

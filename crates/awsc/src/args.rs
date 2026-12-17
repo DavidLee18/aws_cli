@@ -158,56 +158,59 @@ pub enum Arity {
     Many,
 }
 
+/// Hand-written command trees own `--page-size`. It is not the injected pagination
+/// control there, and it is validated differently, so it has to reach the subcommand.
+fn service_owns_arguments(service: &str, operation: &str) -> bool {
+    service == "s3"
+        || service == "configure"
+        || (service == "sso" && matches!(operation, "login" | "logout"))
+}
+
 pub fn parse(argv: &[String]) -> Result<Outcome, String> {
     if argv.is_empty() {
         return Ok(Outcome::Usage);
     }
-    if argv[0] == "help" || argv[0] == "--help" || argv[0] == "-h" {
-        return Ok(Outcome::Help(crate::help::Request::TopLevel));
-    }
-    // The version line stands alone: the reference prints it and nothing else, where
-    // `help` prints the usage block. Sharing `Outcome::Help` printed both.
-    if argv[0] == "--version" {
-        return Ok(Outcome::Version);
-    }
 
-    let service = argv[0].clone();
-    if service.starts_with('-') {
-        return Err(format!("expected a service name, got `{service}`"));
-    }
-    let operation = match argv.get(1).cloned() {
-        Some(operation) => operation,
-        // Bare `aws configure` is a command in its own right -- the interactive prompt --
-        // so it reaches the dispatcher with an empty operation and gets told what is
-        // actually missing, rather than "expected a subcommand".
-        None if service == "configure" => String::new(),
-        // `update-models` takes no subcommand: it is the whole command.
-        None if service == "update-models" => String::new(),
-        None => return Err(format!("`{service}`: expected a subcommand")),
-    };
-    if operation == "help" || operation == "--help" || operation == "-h" {
-        return Ok(Outcome::Help(crate::help::Request::Service(service)));
-    }
-
-    let mut parsed = Parsed { service, operation, ..Parsed::blank() };
+    let mut parsed = Parsed::blank();
 
     // Whether `--cli-binary-format` was given, so the profile is consulted only when it
     // was not. Unlike `cli_error_format` there is no environment variable in the chain
     // (`clidriver.py:_construct_cli_binary_format_chain`).
     let mut binary_format_given = false;
 
-    // In the `s3` tree `--page-size` is a per-command argument, not the injected
-    // pagination control, and it is validated differently — so it has to reach the
-    // subcommand rather than being consumed here. `--no-paginate` and `--output` really
-    // are accepted-and-ignored there, so those stay global.
-    let owns_its_arguments = parsed.service == "s3"
-        || parsed.service == "configure"
-        || (parsed.service == "sso" && matches!(parsed.operation.as_str(), "login" | "logout"));
-
-    let mut i = 2;
+    // Global options are accepted before the service, between the service and the
+    // operation, and after the operation — the same three places the reference allows
+    // them. The first two non-option words are the service and the operation.
+    let mut i = 0;
     while i < argv.len() {
         let arg = &argv[i];
-        if !arg.starts_with("--") {
+        // `-h` is the one single-dash option. A single dash after the command words is
+        // a positional (a filename of `-`), which is what the loop used to do.
+        let option = arg.starts_with("--") || arg == "-h";
+        if !option {
+            if parsed.service.is_empty() {
+                if arg.starts_with('-') {
+                    return Err(format!("expected a service name, got `{arg}`"));
+                }
+                if arg == "help" {
+                    return Ok(Outcome::Help(crate::help::Request::TopLevel));
+                }
+                parsed.service = arg.clone();
+                i += 1;
+                continue;
+            }
+            if parsed.operation.is_empty() {
+                if arg == "help" {
+                    return Ok(Outcome::Help(crate::help::Request::Service(parsed.service)));
+                }
+                parsed.operation = arg.clone();
+                i += 1;
+                continue;
+            }
+            // In the `s3` tree `--page-size` is a per-command argument, not the injected
+            // pagination control. `--no-paginate` and `--output` really are
+            // accepted-and-ignored there, so those stay global.
+            let owns_its_arguments = service_owns_arguments(&parsed.service, &parsed.operation);
             // `aws ec2 describe-instances help` asks for the operation's page. Catching it
             // here matters: it used to be kept as a positional, and the command then ran
             // — an API call for someone who asked to read about one. The hand-written
@@ -239,6 +242,8 @@ pub fn parse(argv: &[String]) -> Result<Outcome, String> {
             i += 1;
             continue;
         }
+        let owns_its_arguments = service_owns_arguments(&parsed.service, &parsed.operation);
+        let command_ready = !parsed.service.is_empty() && !parsed.operation.is_empty();
         // Support both `--flag value` and `--flag=value`.
         let (name, inline) = match arg.split_once('=') {
             Some((n, v)) => (n.to_string(), Some(v.to_string())),
@@ -264,6 +269,10 @@ pub fn parse(argv: &[String]) -> Result<Outcome, String> {
                 parsed.output_given = true;
             }
             "--debug" => parsed.debug = true,
+            // The version line stands alone: the reference prints it and nothing else,
+            // wherever the flag sits. `help` prints the usage block; sharing
+            // `Outcome::Help` printed both.
+            "--version" => return Ok(Outcome::Version),
             // Pagination controls are injected into every paginated operation, so they
             // are parsed here rather than bound to a model member.
             "--no-paginate" => parsed.no_paginate = true,
@@ -272,7 +281,11 @@ pub fn parse(argv: &[String]) -> Result<Outcome, String> {
                 parsed.max_items =
                     Some(v.parse().map_err(|_| format!("--max-items: `{v}` is not a number"))?);
             }
-            "--page-size" if !owns_its_arguments => {
+            // Before the operation is known, this is still the pagination control.
+            // `s3` (and only `s3`, among the trees that own the flag) is handed the
+            // value back after the command words are in place. Once the operation is
+            // known, a service that owns the flag parses it as its own argument.
+            "--page-size" if !command_ready || !owns_its_arguments => {
                 let v = take_value()?;
                 parsed.page_size =
                     Some(v.parse().map_err(|_| format!("--page-size: `{v}` is not a number"))?);
@@ -357,13 +370,26 @@ pub fn parse(argv: &[String]) -> Result<Outcome, String> {
             // the service. The reference has no such flag at all -- it spells this `help`
             // -- but a reader who types it should get the page, not "Unknown options".
             "--help" | "-h" => {
-                return Ok(Outcome::Help(if parsed.operation.is_empty() {
+                return Ok(Outcome::Help(if parsed.service.is_empty() {
+                    crate::help::Request::TopLevel
+                } else if parsed.operation.is_empty() {
                     crate::help::Request::Service(parsed.service)
                 } else {
                     crate::help::Request::Operation(parsed.service, parsed.operation)
                 }))
             }
             other => {
+                // A non-global flag cannot be the service or the operation. Taking it as
+                // one is how `--profile` was rejected with "expected a service name".
+                if !command_ready {
+                    if parsed.service.is_empty() {
+                        return Err(format!("expected a service name, got `{arg}`"));
+                    }
+                    return Err(format!(
+                        "`{}`: expected a subcommand, got `{arg}`",
+                        parsed.service
+                    ));
+                }
                 // Operation parameters are resolved against the model later; store the
                 // raw value here (or None, which a boolean member will interpret).
                 parsed.extras.push(arg.clone());
@@ -413,6 +439,36 @@ pub fn parse(argv: &[String]) -> Result<Outcome, String> {
             }
         }
         i += 1;
+    }
+
+    if parsed.service.is_empty() {
+        return Err("expected a service name".to_string());
+    }
+    // Bare `aws configure` is a command in its own right -- the interactive prompt --
+    // so it reaches the dispatcher with an empty operation and gets told what is
+    // actually missing, rather than "expected a subcommand". `update-models` takes no
+    // subcommand: it is the whole command.
+    if parsed.operation.is_empty()
+        && parsed.service != "configure"
+        && parsed.service != "update-models"
+    {
+        return Err(format!("`{}`: expected a subcommand", parsed.service));
+    }
+
+    // `--page-size` seen before the service name was parsed as the pagination control,
+    // because the service was not known yet. `s3` owns that flag and validates it
+    // itself, so hand the value back rather than dropping it.
+    if parsed.service == "s3" {
+        if let Some(size) = parsed.page_size.take() {
+            // A later `--page-size` on the command itself is already stored, and it
+            // wins: the s3 parser walks `extras` in order and keeps the last value.
+            if !parsed.parameters.contains_key("--page-size") {
+                let text = size.to_string();
+                parsed.extras.insert(0, text.clone());
+                parsed.extras.insert(0, "--page-size".to_string());
+                parsed.parameters.insert("--page-size".to_string(), Some(text));
+            }
+        }
     }
 
     // The profile is the only other source for this one, and only when the flag is absent.
@@ -1608,6 +1664,265 @@ mod tests {
         .expect("binds")
         .expect("input");
         assert_eq!(built["Payload"], serde_json::json!({"a": 1}));
+    }
+
+    /// The command the bug rejected: a global option before the service name.
+    #[test]
+    fn globals_are_accepted_before_the_service() {
+        let p = run(&[
+            "--profile",
+            "bridge",
+            "lightsail",
+            "get-static-ips",
+            "--region",
+            "ap-northeast-1",
+        ]);
+        assert_eq!(p.service, "lightsail");
+        assert_eq!(p.operation, "get-static-ips");
+        assert_eq!(p.profile.as_deref(), Some("bridge"));
+        assert_eq!(p.region.as_deref(), Some("ap-northeast-1"));
+    }
+
+    /// A value-taking flag must consume its value, and a boolean must not consume the
+    /// service name that follows it.
+    #[test]
+    fn value_flags_do_not_swallow_the_service_and_booleans_stay_boolean() {
+        let valued = run(&["--output", "json", "lightsail", "get-static-ips"]);
+        assert_eq!(valued.service, "lightsail");
+        assert_eq!(valued.operation, "get-static-ips");
+        assert_eq!(valued.output, Format::Json);
+        assert!(valued.output_given);
+
+        let equals = run(&["--output=text", "lightsail", "get-static-ips"]);
+        assert_eq!(equals.service, "lightsail");
+        assert_eq!(equals.output, Format::Text);
+
+        let debug = run(&["--debug", "lightsail", "get-static-ips"]);
+        assert_eq!(debug.service, "lightsail");
+        assert_eq!(debug.operation, "get-static-ips");
+        assert!(debug.debug);
+
+        let switched = run(&["--no-verify-ssl=true", "lightsail", "get-static-ips"]);
+        assert_eq!(switched.service, "lightsail");
+        assert!(!switched.verify_ssl);
+
+        let err = match parse(&argv(&["--bogus", "lightsail", "get-static-ips"])) {
+            Err(err) => err,
+            Ok(_) => panic!("an unknown flag before the service should be rejected"),
+        };
+        assert!(err.contains("expected a service name"), "{err}");
+        assert!(err.contains("--bogus"), "{err}");
+    }
+
+    /// Every global option, in each of the three positions the reference allows, and
+    /// both `--flag value` and `--flag=value` where the flag takes a value.
+    #[test]
+    fn every_global_option_is_accepted_in_every_position() {
+        // (flag, value, check). Booleans use an empty value and are not written with `=`.
+        struct Case {
+            flag: &'static str,
+            value: Option<&'static str>,
+            check: fn(&Parsed),
+        }
+        let cases = [
+            Case { flag: "--profile", value: Some("bridge"), check: |p| {
+                assert_eq!(p.profile.as_deref(), Some("bridge"));
+            }},
+            Case { flag: "--region", value: Some("ap-northeast-1"), check: |p| {
+                assert_eq!(p.region.as_deref(), Some("ap-northeast-1"));
+            }},
+            Case { flag: "--output", value: Some("yaml"), check: |p| {
+                assert_eq!(p.output, Format::Yaml);
+                assert!(p.output_given);
+            }},
+            Case { flag: "--endpoint-url", value: Some("https://example.invalid"), check: |p| {
+                assert_eq!(p.endpoint_url.as_deref(), Some("https://example.invalid"));
+            }},
+            Case { flag: "--ca-bundle", value: Some("/tmp/ca.pem"), check: |p| {
+                assert_eq!(p.ca_bundle.as_deref(), Some("/tmp/ca.pem"));
+            }},
+            Case { flag: "--cli-connect-timeout", value: Some("3"), check: |p| {
+                assert_eq!(p.connect_timeout, Some(3));
+            }},
+            Case { flag: "--cli-read-timeout", value: Some("9"), check: |p| {
+                assert_eq!(p.read_timeout, Some(9));
+            }},
+            Case { flag: "--color", value: Some("on"), check: |p| {
+                assert_eq!(p.color.as_deref(), Some("on"));
+            }},
+            Case { flag: "--query", value: Some("Name"), check: |p| {
+                assert_eq!(p.query.as_deref(), Some("Name"));
+            }},
+            Case { flag: "--cli-input-json", value: Some("file:///tmp/in.json"), check: |p| {
+                assert_eq!(p.cli_input.as_deref(), Some("file:///tmp/in.json"));
+                assert!(!p.cli_input_yaml);
+            }},
+            Case { flag: "--cli-input-yaml", value: Some("file:///tmp/in.yaml"), check: |p| {
+                assert_eq!(p.cli_input.as_deref(), Some("file:///tmp/in.yaml"));
+                assert!(p.cli_input_yaml);
+            }},
+            Case { flag: "--max-items", value: Some("5"), check: |p| {
+                assert_eq!(p.max_items, Some(5));
+            }},
+            Case { flag: "--page-size", value: Some("20"), check: |p| {
+                assert_eq!(p.page_size, Some(20));
+            }},
+            Case { flag: "--starting-token", value: Some("tok"), check: |p| {
+                assert_eq!(p.starting_token.as_deref(), Some("tok"));
+            }},
+            Case { flag: "--cli-binary-format", value: Some("raw-in-base64-out"), check: |p| {
+                assert_eq!(p.binary_format, BinaryFormat::RawInBase64Out);
+                assert!(p.binary_format_given);
+            }},
+            Case { flag: "--cli-error-format", value: Some("json"), check: |p| {
+                assert_eq!(p.error_format.as_deref(), Some("json"));
+            }},
+            Case { flag: "--debug", value: None, check: |p| assert!(p.debug) },
+            Case { flag: "--no-paginate", value: None, check: |p| assert!(p.no_paginate) },
+            Case { flag: "--no-verify-ssl", value: None, check: |p| assert!(!p.verify_ssl) },
+            Case { flag: "--no-sign-request", value: None, check: |p| assert!(p.no_sign_request) },
+            Case { flag: "--no-cli-pager", value: None, check: |_| {} },
+            Case { flag: "--no-cli-auto-prompt", value: None, check: |_| {} },
+        ];
+
+        for case in cases {
+            for (place, tokens) in placements(case.flag, case.value) {
+                let parsed = run_owned(&tokens);
+                assert_eq!(parsed.service, "lightsail", "{place} {}", case.flag);
+                assert_eq!(parsed.operation, "get-static-ips", "{place} {}", case.flag);
+                (case.check)(&parsed);
+            }
+        }
+    }
+
+    /// `--generate-cli-skeleton` takes an optional mode and must not swallow the service
+    /// when the mode is omitted.
+    #[test]
+    fn generate_cli_skeleton_keeps_its_optional_value() {
+        let bare = run(&["--generate-cli-skeleton", "lightsail", "get-static-ips"]);
+        assert_eq!(bare.service, "lightsail");
+        assert_eq!(bare.generate_skeleton.as_deref(), Some("input"));
+
+        let spaced = run(&["lightsail", "--generate-cli-skeleton", "output", "get-static-ips"]);
+        assert_eq!(spaced.operation, "get-static-ips");
+        assert_eq!(spaced.generate_skeleton.as_deref(), Some("output"));
+
+        let equals = run(&["lightsail", "get-static-ips", "--generate-cli-skeleton=yaml-input"]);
+        assert_eq!(equals.generate_skeleton.as_deref(), Some("yaml-input"));
+    }
+
+    /// `s3` owns `--page-size`. It stays a command argument wherever it appears, including
+    /// before the service name, and is not the pagination control.
+    #[test]
+    fn s3_keeps_page_size_as_its_own_argument() {
+        for tokens in [
+            vec!["s3", "ls", "--page-size", "10"],
+            vec!["s3", "ls", "--page-size=10"],
+            vec!["s3", "--page-size", "10", "ls"],
+            vec!["s3", "--page-size=10", "ls"],
+            vec!["--page-size", "10", "s3", "ls"],
+            vec!["--page-size=10", "s3", "ls"],
+        ] {
+            let p = run(&tokens);
+            assert_eq!(p.service, "s3", "{tokens:?}");
+            assert_eq!(p.operation, "ls", "{tokens:?}");
+            assert_eq!(p.page_size, None, "{tokens:?}");
+            assert_eq!(
+                p.parameters.get("--page-size").map(Option::as_deref),
+                Some(Some("10")),
+                "{tokens:?}"
+            );
+        }
+    }
+
+    /// A missing value is still an error, and `--cli-auto-prompt` is still refused,
+    /// including when it precedes the service.
+    #[test]
+    fn global_flags_keep_their_errors_ahead_of_the_service() {
+        let missing = match parse(&argv(&["--profile"])) {
+            Err(err) => err,
+            Ok(_) => panic!("--profile without a value should be rejected"),
+        };
+        assert!(missing.contains("requires a value"), "{missing}");
+
+        let prompt = match parse(&argv(&["--cli-auto-prompt", "lightsail", "get-static-ips"])) {
+            Err(err) => err,
+            Ok(_) => panic!("--cli-auto-prompt should be rejected"),
+        };
+        assert!(prompt.contains("not implemented"), "{prompt}");
+
+        let output = match parse(&argv(&["lightsail", "--output", "xml", "get-static-ips"])) {
+            Err(err) => err,
+            Ok(_) => panic!("an invalid --output should be rejected"),
+        };
+        assert!(output.contains("invalid --output"), "{output}");
+    }
+
+    /// Help and version stay where they were, and also work once globals may precede them.
+    #[test]
+    fn help_and_version_still_resolve_with_leading_globals() {
+        use crate::help::Request;
+        assert!(matches!(parse(&argv(&["--version"])).unwrap(), Outcome::Version));
+        assert!(matches!(
+            parse(&argv(&["--profile", "bridge", "--version"])).unwrap(),
+            Outcome::Version
+        ));
+        assert!(matches!(
+            parse(&argv(&["lightsail", "--version"])).unwrap(),
+            Outcome::Version
+        ));
+        assert!(matches!(
+            parse(&argv(&["--debug", "--help"])).unwrap(),
+            Outcome::Help(Request::TopLevel)
+        ));
+        assert!(matches!(
+            parse(&argv(&["--profile", "bridge", "lightsail", "--help"])).unwrap(),
+            Outcome::Help(Request::Service(service)) if service == "lightsail"
+        ));
+        assert!(matches!(
+            parse(&argv(&["lightsail", "--profile", "bridge", "get-static-ips", "--help"])).unwrap(),
+            Outcome::Help(Request::Operation(service, operation))
+                if service == "lightsail" && operation == "get-static-ips"
+        ));
+        // Bare commands that take no subcommand are unchanged.
+        let configure = run(&["--profile", "bridge", "configure"]);
+        assert_eq!(configure.service, "configure");
+        assert!(configure.operation.is_empty());
+        assert_eq!(configure.profile.as_deref(), Some("bridge"));
+    }
+
+    fn run_owned(items: &[String]) -> Parsed {
+        match parse(items) {
+            Ok(Outcome::Run(parsed)) => *parsed,
+            Ok(_) => panic!("expected a runnable command, got help or usage"),
+            Err(err) => panic!("{err}"),
+        }
+    }
+
+    /// `--flag value` and `--flag=value` at before / between / after.
+    fn placements(flag: &str, value: Option<&str>) -> Vec<(&'static str, Vec<String>)> {
+        let mut out = Vec::new();
+        let push = |place: &'static str, head: &[&str], tail: &[&str], out: &mut Vec<(_, Vec<String>)>| {
+            let mut spaced = Vec::new();
+            spaced.extend(head.iter().map(|s| (*s).to_string()));
+            spaced.push(flag.to_string());
+            if let Some(value) = value {
+                spaced.push(value.to_string());
+            }
+            spaced.extend(tail.iter().map(|s| (*s).to_string()));
+            out.push((place, spaced));
+            if let Some(value) = value {
+                let mut equals = Vec::new();
+                equals.extend(head.iter().map(|s| (*s).to_string()));
+                equals.push(format!("{flag}={value}"));
+                equals.extend(tail.iter().map(|s| (*s).to_string()));
+                out.push((place, equals));
+            }
+        };
+        push("before", &[], &["lightsail", "get-static-ips"], &mut out);
+        push("between", &["lightsail"], &["get-static-ips"], &mut out);
+        push("after", &["lightsail", "get-static-ips"], &[], &mut out);
+        out
     }
 }
 
